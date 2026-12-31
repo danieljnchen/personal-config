@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Write fresh AWS credentials for every configured profile into every
+# configured sandbox's ~/.aws/credentials. Meant to run from a timer.
+#
+# If any profile fails (usually an expired SSO session), nothing is written:
+# the sandboxes keep their old credentials until they expire, and this exits
+# non-zero so the failure shows in `systemctl --user status`. Fix it with
+# `aws sso login --profile <p> --use-device-code`.
+set -uo pipefail
+source "$(dirname "$(readlink -f "$0")")/sbx-host-lib.sh"
+
+profiles=$(conf_lines aws-profile) || exit 1
+sandboxes=$(conf_lines sandbox | awk '{print $1}') || exit 1
+[[ -n $profiles ]] || { log "sbx-host-aws-creds: no aws-profile lines in $SBX_HOST_CONF"; exit 0; }
+
+contents=""
+failed=0
+while read -r profile; do
+  [[ -n $profile ]] || continue
+  if ! json=$(aws configure export-credentials --profile "$profile" --format process 2>&1); then
+    log "sbx-host-aws-creds: can't get credentials for profile '$profile': $json"
+    log "sbx-host-aws-creds: run: aws sso login --profile $profile --use-device-code"
+    failed=1; continue
+  fi
+  if ! block=$(python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+lines = ["[" + sys.argv[1] + "]",
+         "aws_access_key_id = " + d["AccessKeyId"],
+         "aws_secret_access_key = " + d["SecretAccessKey"]]
+if d.get("SessionToken"):
+    lines.append("aws_session_token = " + d["SessionToken"])
+lines.append("# expires " + d.get("Expiration", "never"))
+print("\n".join(lines))' "$profile" <<<"$json"); then
+    log "sbx-host-aws-creds: unexpected output for profile '$profile'"
+    failed=1; continue
+  fi
+  contents+="$block"$'\n'
+done <<<"$profiles"
+
+if (( failed )); then
+  log "sbx-host-aws-creds: not writing any credentials until every profile works"
+  exit 1
+fi
+
+status=0
+while read -r name; do
+  [[ -n $name ]] || continue
+  # Credentials go over stdin, so they never show up in a process list.
+  if printf '%s' "$contents" | sbx exec -i "$name" sh -c \
+      'umask 077 && mkdir -p "$HOME/.aws" && cat > "$HOME/.aws/credentials.new" && mv "$HOME/.aws/credentials.new" "$HOME/.aws/credentials"'; then
+    log "sbx-host-aws-creds: updated $name"
+  else
+    log "sbx-host-aws-creds: failed to update $name"
+    status=1
+  fi
+done <<<"$sandboxes"
+exit $status
