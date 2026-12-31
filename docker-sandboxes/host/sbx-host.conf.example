@@ -1,0 +1,19 @@
+# sbx-host configuration. Install to ~/.config/sbx-host/sbx-host.conf.
+# One setting per line; # starts a comment. Fields are separated by spaces
+# and can't contain spaces themselves.
+
+# sandbox NAME WORKSPACE KIT
+#   A sandbox to keep running. Created with `sbx create` if it doesn't exist,
+#   then started detached. WORKSPACE is the host folder mounted into it.
+sandbox sb0 /home/USER/sandboxes docker.io/danieljnchen/dchen-general-sbx:v0.5.0
+
+# aws-profile NAME
+#   An AWS profile on the host whose credentials are written into every
+#   sandbox's ~/.aws/credentials. Repeat for more profiles.
+aws-profile default
+
+# remote-control NAME WORKDIR [ARGS...]
+#   Keep `claude remote-control` running inside sandbox NAME, started in
+#   WORKDIR (a path inside the sandbox). ARGS are passed to it as is.
+#   Leave this out for a sandbox that shouldn't run Remote Control.
+remote-control sb0 /home/agent/workspace --permission-mode bypassPermissions
