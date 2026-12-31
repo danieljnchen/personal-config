@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bring up every sandbox in the sbx-host config: create it if it's missing,
-# start it detached, and start `claude remote-control` inside it if the
-# config asks for that. Safe to run again at any time.
+# then start it detached. Safe to run again at any time. Remote Control
+# inside the sandbox is started by the kit (see ../kits/general).
 set -uo pipefail
 source "$(dirname "$(readlink -f "$0")")/sbx-host-lib.sh"
 
@@ -39,30 +39,5 @@ while read -r name workspace kit; do
     status=1
   fi
 done <<<"$sandboxes"
-
-rc_lines=$(conf_lines remote-control) || exit 1
-while read -r name workdir args; do
-  [[ -n $name ]] || continue
-  if [[ -z $workdir ]]; then
-    log "sbx-host-up: bad remote-control line for '$name': need NAME WORKDIR"
-    status=1; continue
-  fi
-  read -ra rc_args <<<"$args"
-  # Runs inside the sandbox. Skips if Remote Control is already running, in
-  # any tmux session. Otherwise starts it in a tmux session named
-  # remote-control, in a loop that restarts it if it exits. Stop it with
-  # `tmux kill-session -t remote-control`.
-  script="if tmux has-session -t remote-control 2>/dev/null || pgrep -f '^claude remote-control' >/dev/null; then
-  echo 'remote-control already running'; exit 0
-fi
-tmux new-session -d -s remote-control -c $(printf '%q' "$workdir") \\
-  bash -lc 'while true; do claude remote-control \"\$@\"; echo \"remote-control exited (\$?), restarting in 10s\"; sleep 10; done' remote-control${rc_args[*]:+ $(printf '%q ' "${rc_args[@]}")}
-echo 'remote-control started'"
-  log "sbx-host-up: ensuring remote-control in $name"
-  if ! sbx exec "$name" bash -c "$script"; then
-    log "sbx-host-up: failed to start remote-control in $name"
-    status=1
-  fi
-done <<<"$rc_lines"
 
 exit $status

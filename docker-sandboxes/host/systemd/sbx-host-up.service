@@ -1,5 +1,5 @@
 [Unit]
-Description=Bring up the configured Docker sandboxes and Remote Control
+Description=Bring up the configured Docker sandboxes
 
 [Service]
 Type=oneshot

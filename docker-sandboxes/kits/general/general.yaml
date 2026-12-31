@@ -20,6 +20,14 @@ capabilities:
   # than running the image's entrypoint as PID 1, and honors the identity
   # the image config declares instead of assuming one.
   - type: com.docker.sandbox/sbx@1
+  # Keep `claude remote-control` running, so agent sessions can be started
+  # from claude.ai/code or the Claude app. See files/home/bin/remote-control.sh.
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      startup:
+        - command: ["bash", "/home/agent/bin/remote-control.sh"]
+          background: true
+          description: Keep claude remote-control running
   # Keep running after the last session disconnects, like `sbx run -d`.
   - type: com.docker.sandbox/long-running@1
   # Start again after a host reboot or runtime restart, if the runtime

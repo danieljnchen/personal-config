@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for the sbx-host scripts, using fake sbx, aws, tmux and pgrep
-# commands. Run: bash tests/run-tests.sh
+# Tests for the sbx-host scripts (fake sbx and aws commands) and the general
+# kit's remote-control.sh (fake claude). Run: bash tests/run-tests.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 pass=0 fail=0
@@ -10,11 +10,11 @@ check() { # check DESCRIPTION COMMAND...
 
 setup() {
   T=$(mktemp -d)
-  mkdir -p "$T/bin" "$T/inner" "$T/homes"
+  mkdir -p "$T/bin" "$T/homes"
   export T SBX_HOST_CONF="$T/sbx-host.conf"
   : > "$T/sandboxes"; : > "$T/log"
   # Fake sbx: records calls; `exec` runs the command locally with a
-  # per-sandbox HOME and the fake tmux/pgrep first on PATH.
+  # per-sandbox HOME.
   cat > "$T/bin/sbx" <<'SBX'
 #!/usr/bin/env bash
 { printf "sbx %s" "$*" | tr "\n" " "; echo; } >> "$T/log"
@@ -25,17 +25,9 @@ case $1 in
   run) ;;
   exec) shift; [[ $1 == -i ]] && shift; name=$1; shift
         mkdir -p "$T/homes/$name"
-        HOME="$T/homes/$name" PATH="$T/inner:$PATH" "$@" ;;
+        HOME="$T/homes/$name" "$@" ;;
 esac
 SBX
-  cat > "$T/inner/tmux" <<'TMUX'
-#!/usr/bin/env bash
-echo "tmux $*" >> "$T/log"
-[[ $1 == has-session ]] && [[ -f $T/tmux-has ]] && exit 0
-[[ $1 == has-session ]] && exit 1
-exit 0
-TMUX
-  printf '#!/bin/sh\n[ -f "$T/rc-running" ]\n' > "$T/inner/pgrep"
   cat > "$T/bin/aws" <<'AWS'
 #!/usr/bin/env bash
 # aws configure export-credentials --profile P --format process
@@ -43,7 +35,7 @@ p=$4
 [[ -f $T/expired-$p ]] && { echo "Error loading SSO Token: Token for $p does not exist" >&2; exit 255; }
 echo "{\"Version\":1,\"AccessKeyId\":\"AKIA$p\",\"SecretAccessKey\":\"secret$p\",\"SessionToken\":\"tok$p\",\"Expiration\":\"2027-01-01T00:00:00Z\"}"
 AWS
-  chmod +x "$T/bin/"* "$T/inner/"*
+  chmod +x "$T/bin/"*
   export PATH="$T/bin:$PATH"
 }
 
@@ -53,7 +45,6 @@ cat > "$SBX_HOST_CONF" <<CONF
 # comment line
 sandbox sb0 $T/ws0 kit:v1   # trailing comment
 sandbox sb1 $T/ws1 kit:v1
-remote-control sb0 /home/agent/work --permission-mode bypassPermissions --name sb0-rc
 CONF
 echo sb0 > "$T/sandboxes"
 out=$("$here/bin/sbx-host-up" 2>&1); rc=$?
@@ -62,16 +53,7 @@ check "existing sb0 not recreated" bash -c '! grep -q "create .*--name sb0" "$T/
 check "missing sb1 created with kit and workspace" grep -q "sbx create --no-input --no-progress --name sb1 kit:v1 $T/ws1" "$T/log"
 check "workspace dir made" test -d "$T/ws1"
 check "both started detached" bash -c '[[ $(grep -c "sbx run --no-input -d --name sb[01]" "$T/log") == 2 ]]'
-check "remote-control only in sb0" bash -c '! grep -q "sbx exec sb1" "$T/log"'
-check "tmux started with workdir and args" grep -q "^tmux new-session -d -s remote-control -c /home/agent/work bash -lc" "$T/log"
-check "args passed through" grep -q "^tmux new-session .* remote-control --permission-mode bypassPermissions --name sb0-rc$" "$T/log"
-
-: > "$T/log"; touch "$T/tmux-has"
-"$here/bin/sbx-host-up" >/dev/null 2>&1
-check "no second tmux session if one exists" bash -c '! grep -q "^tmux new-session" "$T/log"'
-rm "$T/tmux-has"; touch "$T/rc-running"; : > "$T/log"
-"$here/bin/sbx-host-up" >/dev/null 2>&1
-check "no tmux session if remote-control already runs elsewhere" bash -c '! grep -q "^tmux new-session" "$T/log"'
+check "up never execs into a sandbox" bash -c '! grep -q "sbx exec" "$T/log"'
 
 setup
 echo "sandbox sb0 $T/ws0 kit:v1" > "$SBX_HOST_CONF"; touch "$T/sbx-down"
@@ -106,6 +88,41 @@ out=$("$here/bin/sbx-host-aws-creds" 2>&1); rc=$?
 check "creds fails when a profile is expired" test $rc -eq 1
 check "says to run sso login" grep -q "aws sso login --profile dev --use-device-code" <<<"$out"
 check "old creds left in place on failure" test "$(cat "$f")" = "$before"
+
+# --- kit: remote-control.sh ---
+rc_script="$here/../kits/general/files/home/bin/remote-control.sh"
+rc_setup() {
+  setup
+  export HOME="$T/home"; mkdir -p "$HOME/.local/bin"
+  # Fake claude: records its folder and args, then exits so the loop restarts.
+  printf '#!/bin/sh\necho "$PWD $*" >> "$T/claude-calls"; exit 3\n' > "$HOME/.local/bin/claude"
+  chmod +x "$HOME/.local/bin/claude"
+  : > "$T/claude-calls"
+}
+rc_setup
+(timeout 2 bash "$rc_script")
+check "default: runs in ~/workspace with bypassPermissions" grep -qx "$HOME/workspace remote-control --permission-mode bypassPermissions" "$T/claude-calls"
+check "logs to ~/.local/state" grep -q "exited (3); restarting" "$HOME/.local/state/remote-control.log"
+
+rc_setup
+mkdir -p "$HOME/.config"
+printf 'RC_WORKDIR=%s\nRC_ARGS=(--name "my rc")\n' "$T/elsewhere" > "$HOME/.config/remote-control.env"
+(timeout 2 bash "$rc_script")
+check "config sets folder and args" grep -qx "$T/elsewhere remote-control --name my rc" "$T/claude-calls"
+
+rc_setup
+mkdir -p "$HOME/.config"; echo RC_ENABLED=0 > "$HOME/.config/remote-control.env"
+timeout 2 bash "$rc_script"; rc=$?
+check "RC_ENABLED=0 exits at once" test $rc -eq 0
+check "RC_ENABLED=0 never runs claude" test ! -s "$T/claude-calls"
+
+rc_setup
+(timeout 3 bash "$rc_script") & first=$!
+sleep 0.5
+timeout 2 bash "$rc_script"; rc=$?
+wait $first
+check "second copy exits at once while one runs" test $rc -eq 0
+check "second copy notes it" grep -q "another remote-control.sh is running" "$HOME/.local/state/remote-control.log"
 
 [[ -n ${KEEP:-} ]] && echo "last tmp: $T"
 echo "passed $pass, failed $fail"
